@@ -10,6 +10,8 @@ Security posture (public-link deployment):
 - Retention: finished files are deleted after JOB_TTL, failed jobs are cleaned at once.
 """
 import base64
+import hashlib
+import hmac
 import ipaddress
 import os
 import re
@@ -27,7 +29,7 @@ from urllib.parse import urlsplit, urljoin
 
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 BASE = Path(__file__).resolve().parent
@@ -85,23 +87,108 @@ class DlReq(BaseModel):
 
 # ---------------------------------------------------------------- auth / limits
 
+SESSION_COOKIE = "vd_session"
+SESSION_TTL = 30 * 24 * 3600
+LOGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12"><title>دخول</title>
+<style>
+ body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+  background:radial-gradient(1200px 600px at 50% -10%, #16203a 0%, #0b0d12 55%);
+  color:#eef1f7;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif;padding:24px}
+ .box{width:100%;max-width:380px;background:#151923;border:1px solid #262d3b;border-radius:18px;padding:22px}
+ h1{font-size:20px;margin:0 0 6px}
+ p{color:#8b95a7;font-size:13.5px;margin:0 0 18px}
+ input{width:100%;box-sizing:border-box;background:#1c212d;border:1px solid #262d3b;border-radius:12px;
+  color:#eef1f7;padding:14px;font-size:16px;outline:none}
+ input:focus{border-color:#4c8dff}
+ button{width:100%;margin-top:12px;font:inherit;font-weight:600;cursor:pointer;border:none;border-radius:12px;
+  padding:15px;background:#4c8dff;color:#fff}
+ .err{color:#ff6b6b;font-size:13px;margin-top:12px}
+</style></head><body>
+<form class="box" method="post" action="/login">
+  <h1>تحميل الفيديوهات</h1>
+  <p>اكتب كلمة السر للدخول</p>
+  <input type="password" name="password" placeholder="كلمة السر" autofocus autocomplete="current-password" dir="ltr">
+  <button type="submit">دخول</button>
+  __ERR__
+</form></body></html>"""
+
+
+def _sig(exp: str) -> str:
+    key = (PASSWORD or "open").encode()
+    return hmac.new(key, exp.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def make_session() -> str:
+    exp = str(int(time.time()) + SESSION_TTL)
+    return f"{exp}.{_sig(exp)}"
+
+
+def session_ok(token: str) -> bool:
+    try:
+        exp, sig = token.split(".", 1)
+        if int(exp) < time.time():
+            return False
+        return hmac.compare_digest(sig, _sig(exp))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def basic_ok(header: str) -> bool:
+    if not header.lower().startswith("basic "):
+        return False
+    try:
+        raw = base64.b64decode(header.split(" ", 1)[1]).decode("utf-8", "ignore")
+        _, _, given = raw.partition(":")
+        return secrets.compare_digest(given.encode(), PASSWORD.encode())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(e: str = ""):
+    err = '<div class="err">كلمة السر غلط، جرّب تاني</div>' if e else ""
+    return LOGIN_PAGE.replace("__ERR__", err)
+
+
+@app.post("/login")
+async def login_submit(request: Request):
+    ip = client_ip(request)
+    rate_limit(f"login:{ip}", 8, 60, "محاولات كتير، استنى دقيقة")
+    form = await request.form()
+    given = str(form.get("password", ""))
+    if not PASSWORD or not secrets.compare_digest(given.encode(), PASSWORD.encode()):
+        return RedirectResponse("/login?e=1", status_code=303)
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie(
+        SESSION_COOKIE, make_session(), max_age=SESSION_TTL, httponly=True,
+        samesite="lax", secure=(request.url.scheme == "https"), path="/",
+    )
+    return resp
+
+
+@app.get("/logout")
+def logout():
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    return resp
+
+
 @app.middleware("http")
-async def basic_auth(request: Request, call_next):
+async def auth(request: Request, call_next):
     if PASSWORD:
-        header = request.headers.get("authorization", "")
-        ok = False
-        if header.lower().startswith("basic "):
-            try:
-                raw = base64.b64decode(header.split(" ", 1)[1]).decode("utf-8", "ignore")
-                _, _, given = raw.partition(":")
-                ok = secrets.compare_digest(given.encode(), PASSWORD.encode())
-            except Exception:  # noqa: BLE001
-                ok = False
-        if not ok:
-            return PlainTextResponse(
-                "Authentication required", status_code=401,
-                headers={"WWW-Authenticate": 'Basic realm="video downloader", charset="UTF-8"'},
-            )
+        path = request.url.path
+        if path in ("/login", "/favicon.ico"):
+            return await call_next(request)
+        authed = session_ok(request.cookies.get(SESSION_COOKIE, "")) or basic_ok(
+            request.headers.get("authorization", "")
+        )
+        if not authed:
+            if path.startswith("/api/"):
+                return JSONResponse({"detail": "لازم تدخل الأول"}, status_code=401)
+            return RedirectResponse("/login", status_code=303)
     return await call_next(request)
 
 
