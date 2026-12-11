@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
-from urllib.parse import urlsplit, urljoin
+from urllib.parse import quote, urlsplit, urljoin
 
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Request
@@ -164,7 +164,9 @@ async def login_submit(request: Request):
     resp = RedirectResponse("/", status_code=303)
     resp.set_cookie(
         SESSION_COOKIE, make_session(), max_age=SESSION_TTL, httponly=True,
-        samesite="lax", secure=(request.url.scheme == "https"), path="/",
+        samesite="lax",
+        secure=os.environ.get("COOKIE_INSECURE", "") != "1",
+        path="/",
     )
     return resp
 
@@ -176,10 +178,36 @@ def logout():
     return resp
 
 
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), camera=(), microphone=()",
+    "X-Robots-Tag": "noindex, nofollow",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' https: data:; "
+        "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+        "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for key, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    if request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
 @app.middleware("http")
 async def auth(request: Request, call_next):
     if PASSWORD:
-        path = request.url.path
+        # Use the raw ASGI path: request.url.path is rebuilt from the Host header
+        # and can be poisoned (see GHSA-86qp-5c8j-p5mr).
+        path = request.scope.get("path", "")
         if path in ("/login", "/favicon.ico"):
             return await call_next(request)
         authed = session_ok(request.cookies.get(SESSION_COOKIE, "")) or basic_ok(
@@ -193,9 +221,13 @@ async def auth(request: Request, call_next):
 
 
 def client_ip(request: Request) -> str:
+    # Behind the host's proxy the client can send its own X-Forwarded-For; the
+    # proxy appends the real peer, so the LAST entry is the one to trust.
     fwd = request.headers.get("x-forwarded-for", "")
     if fwd:
-        return fwd.split(",")[0].strip()
+        parts = [p.strip() for p in fwd.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
     return request.client.host if request.client else "unknown"
 
 
@@ -380,7 +412,9 @@ def friendly_error(msg: str) -> str:
         return "اللينك ده بيشاور على عنوان داخلي، مش مسموح."
     if "max-filesize" in m or "larger than" in m:
         return "الملف أكبر من الحد المسموح على الموقع."
-    return msg.split("\n")[0][:300]
+    first = msg.split("\n")[0]
+    first = re.sub(r"(?:/[\w.\-]+){2,}", "…", first)
+    return first[:200]
 
 
 def human_size(n):
@@ -631,9 +665,19 @@ function renderOptions(options){
   options.forEach((o, i) => {
     const b = document.createElement('button');
     b.className = 'opt';
-    const note = (o.kind === 'video' && o.note) ? ' <span class="badge">' + o.note + '</span>' : '';
-    const sub = o.size ? ltr(o.size) : ltrNum(o.note);
-    b.innerHTML = '<span>' + o.label + note + '</span><small>' + sub + '</small>';
+    const lab = document.createElement('span');
+    lab.textContent = o.label;
+    if (o.kind === 'video' && o.note) {
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = o.note;
+      lab.appendChild(document.createTextNode(' '));
+      lab.appendChild(badge);
+    }
+    const sm = document.createElement('small');
+    sm.textContent = o.size ? ltr(o.size) : ltrNum(o.note);
+    b.appendChild(lab);
+    b.appendChild(sm);
     b.addEventListener('click', () => {
       [...box.children].forEach(c=>c.classList.remove('sel'));
       b.classList.add('sel');
@@ -726,6 +770,7 @@ def health():
 @app.post("/api/info")
 def api_info(req: InfoReq, request: Request):
     ip = client_ip(request)
+    rate_limit("info:global", 240, 60, "الموقع مشغول دلوقتي، جرّب بعد دقيقة")
     rate_limit(f"info:{ip}", 20, 60, "بتبحث كتير أوي، استنى دقيقة وجرّب تاني")
     url = follow_and_check(req.url)
     opts = base_opts()
@@ -853,6 +898,7 @@ def _run_job(job_id: str, url: str, selector: str, audio_only: bool, audio_forma
 @app.post("/api/download")
 def api_download(req: DlReq, request: Request):
     ip = client_ip(request)
+    rate_limit("dl:global", 60, 60, "الموقع مشغول دلوقتي، جرّب بعد دقيقة")
     rate_limit(f"dl:{ip}", 5, 600, "٥ تحميلات في ١٠ دقايق، استنى شوية")
     rate_limit(f"dlh:{ip}", 20, 3600, "وصلت لحد التحميلات في الساعة")
     url = follow_and_check(req.url)
@@ -920,7 +966,13 @@ def api_file(job_id: str, request: Request):
     path = Path(job["file"])
     if not path.exists():
         raise HTTPException(404, "الملف اتشال")
-    return FileResponse(path, filename=job["filename"], media_type="application/octet-stream")
+    safe = re.sub(r"[^\w.\- ()]+", "_", job["filename"])[:120] or "video"
+    return FileResponse(
+        path,
+        filename=safe,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f"attachment; filename*=utf-8''{quote(safe)}"},
+    )
 
 
 # ---------------------------------------------------------------- retention
